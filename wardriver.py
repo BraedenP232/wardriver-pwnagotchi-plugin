@@ -414,6 +414,85 @@ class PwndroidClient:
             except Exception as e:
                 logging.error(f'[WARDRIVER] Error while getting GPS position. {e}')
 
+# Pwnagotchi Companion https://github.com/BraedenP232/PwnIOS
+class PwnIOSClient:
+    DEFAULT_HOST = '172.20.10.6' # Default iOS tether ip address, change if needed
+    DEFAULT_PORT = 8080
+
+    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT):
+        self.host = host
+        self.port = port
+        self.coordinates = {
+            'Latitude': None,
+            'Longitude': None,
+            'Altitude': 0.0  # Not provided by PwnIOS, so default to 0.0
+        }
+        self.__destroy = False
+        self.__websocket = None
+
+    async def connect(self):
+        while not self.__websocket and not self.__destroy:
+            try:
+                self.__websocket = await websockets.connect(f'ws://{self.host}:{self.port}')
+                logging.info('[WARDRIVER] Connected to PwnIOS websocket')
+                await self.__get_gps_coordinates()
+            except Exception as e:
+                logging.critical(f'[WARDRIVER] Failed to connect to PwnIOS websocket: {e}')
+                self.__websocket = None
+                await asyncio.sleep(10)  # Retry every 10 seconds
+
+    async def disconnect(self):
+        if self.__websocket:
+            await self.__websocket.close()
+            logging.info('[WARDRIVER] Closed connection to PwnIOS websocket')
+            self.__websocket = None
+            self.__destroy = True
+        else:
+            logging.debug('[WARDRIVER] No websocket to close.')
+
+    def is_connected(self):
+        return self.__websocket is not None
+
+    async def __get_gps_coordinates(self):
+        while self.__websocket and not self.__destroy:
+            try:
+                message = await self.__websocket.recv()
+                data = json.loads(message)
+
+                # Expecting message like:
+                # {
+                #     "type": "gps_update",
+                #     "data": {
+                #         "latitude": ...,
+                #         "longitude": ...,
+                #         "accuracy": ...,
+                #         "last_update": ...
+                #     },
+                #     "enabled": true
+                # }
+
+                if data.get('type') == 'gps_update' and isinstance(data.get('data'), dict):
+                    gps = data['data']
+                    if gps.get('latitude') is not None and gps.get('longitude') is not None:
+                        self.coordinates['Latitude'] = gps['latitude']
+                        self.coordinates['Longitude'] = gps['longitude']
+                        # Altitude not sent by PwnIOS; leave as default 0.0
+                        logging.debug(f"[WARDRIVER] GPS update: {gps['latitude']}, {gps['longitude']}")
+                    else:
+                        logging.debug('[WARDRIVER] Incomplete GPS data received')
+                else:
+                    logging.debug(f"[WARDRIVER] Ignoring non-GPS message: {message}")
+
+                await asyncio.sleep(5)
+
+            except websockets.exceptions.ConnectionClosed:
+                logging.critical('[WARDRIVER] WebSocket closed by PwnIOS. Reconnecting...')
+                self.__websocket = None
+            except json.JSONDecodeError:
+                logging.debug('[WARDRIVER] Invalid JSON received from PwnIOS')
+            except Exception as e:
+                logging.error(f'[WARDRIVER] Unexpected error while receiving GPS: {e}')
+
 
 class Wardriver(plugins.Plugin):
     __author__ = 'CyberArtemio'
@@ -511,7 +590,7 @@ class Wardriver(plugins.Plugin):
         self.__gps_config = dict()
         try:
             self.__gps_config['method'] = self.options['gps']['method']
-            if self.__gps_config['method'] not in ['bettercap', 'gpsd', 'pwndroid']:
+            if self.__gps_config['method'] not in ['bettercap', 'gpsd', 'pwndroid', 'pwnios']:
                 logging.critical('[WARDRIVER] Invalid GPS method provided! Switching back to bettercap (default)')
                 raise Error()
         except:
@@ -566,7 +645,18 @@ class Wardriver(plugins.Plugin):
                 asyncio.run(self.__pwndroid_client.connect())
             except Exception as e:
                 logging.critical(f'[WARDRIVER] Unexpected error while connecting to pwndroid. Error: {e}')
-    
+        elif self.__gps_config['method'] == 'pwnios':
+            try:
+                self.__gps_config['host'] = self.options['gps']['host']
+                self.__gps_config['port'] = self.options['gps']['port']
+            except:
+                self.__gps_config['host'] = PwnIOSClient.DEFAULT_HOST
+                self.__gps_config['port'] = PwnIOSClient.DEFAULT_PORT
+            try:
+                self.__pwnios_client = PwnIOSClient(self.__gps_config['host'], self.__gps_config['port'])
+                asyncio.run(self.__pwnios_client.connect())
+            except Exception as e:
+                logging.critical(f'[WARDRIVER] Unexpected error while connecting to pwnios. Error: {e}')
     def on_ready(self, agent):
         self.__agent_mode = agent.mode
         
@@ -620,6 +710,8 @@ class Wardriver(plugins.Plugin):
             self.__gpsd_client.disconnect()
         if self.__gps_config['method'] == 'pwndroid':
             asyncio.run(self.__pwndroid_client.disconnect())
+        if self.__gps_config['method'] == 'pwnios':
+            asyncio.run(self.__pwnios_client.disconnect())
         self.__db.disconnect()
         logging.info('[WARDRIVER] Plugin unloaded')
 
@@ -656,6 +748,10 @@ class Wardriver(plugins.Plugin):
         if self.__gps_config['method'] == 'pwndroid':
             if self.__pwndroid_client.is_connected():
                 gps_data = self.__pwndroid_client.coordinates
+        if self.__gps_config['method'] == 'pwnios':
+            if self.__pwnios_client.is_connected():
+                gps_data = self.__pwnios_client.coordinates
+
 
         if gps_data and all([ gps_data["Latitude"], gps_data["Longitude"] ]):
             self.__gps_available = True
